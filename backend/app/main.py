@@ -4,10 +4,13 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
+from .cron_auth import cron_auth_status
+from .draw_history import HistoryUnavailable
 from .scheduler import shutdown_scheduler, start_scheduler
 from .service import (
     check_prediction_results,
     generate_weekly_prediction,
+    load_verified_draw,
     run_weekly_maintenance,
     sync_draws,
 )
@@ -35,12 +38,10 @@ app.add_middleware(
 
 
 def require_cron_secret(authorization: str | None) -> None:
-    if not settings.cron_secret:
-        return
-
-    provided = (authorization or "").replace("Bearer ", "")
-    if provided != settings.cron_secret:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    status = cron_auth_status(authorization, settings.cron_secret)
+    if status != 200:
+        message = "Cron authentication is not configured." if status == 503 else "Unauthorized"
+        raise HTTPException(status_code=status, detail=message)
 
 
 @app.get("/health")
@@ -63,6 +64,8 @@ def sync_draws_route(authorization: str | None = Header(default=None)):
         return {"ok": True, **sync_draws()}
     except HTTPException:
         raise
+    except HistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -74,6 +77,8 @@ def generate_weekly_route(authorization: str | None = Header(default=None)):
         return {"ok": True, "prediction": generate_weekly_prediction()}
     except HTTPException:
         raise
+    except HistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -85,6 +90,8 @@ def check_result_route(authorization: str | None = Header(default=None)):
         return {"ok": True, "checked": check_prediction_results()}
     except HTTPException:
         raise
+    except HistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -96,5 +103,16 @@ def run_weekly_maintenance_route(authorization: str | None = Header(default=None
         return {"ok": True, **run_weekly_maintenance()}
     except HTTPException:
         raise
+    except HistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+@app.get("/api/draws/{draw_no}")
+def draw_route(draw_no: int, with_prizes: bool = False, authorization: str | None = Header(default=None)):
+    require_cron_secret(authorization)
+    draw = load_verified_draw(draw_no, with_prizes=with_prizes)
+    if not draw:
+        raise HTTPException(status_code=503, detail="Official lotto draw data is unavailable.")
+    return {"draw": draw}

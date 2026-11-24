@@ -1,9 +1,14 @@
 from __future__ import annotations
 
-from .lotto_model import LOTTO_MODEL_VERSION, generate_combinations
+from .lotto_v3 import VERSION as LOTTO_MODEL_VERSION
+from .lotto_v3 import generate_recommendation
 from .lotto_prizes import resolve_prize_amount
 
-__all__ = ["LOTTO_MODEL_VERSION", "compare_pick_with_draw", "generate_combinations"]
+__all__ = ["LOTTO_MODEL_VERSION", "compare_pick_with_draw", "generate_combinations", "generate_recommendation"]
+
+
+def generate_combinations(draws: list[dict], count: int = 5) -> list[list[int]]:
+    return generate_recommendation(draws, count=count)["picks"]
 
 
 def compare_pick_with_draw(pick: list[int], draw: dict) -> dict:

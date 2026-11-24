@@ -1,24 +1,25 @@
-import { fetchHistory } from '../../../lib/dhlottery';
-import { assertEnoughDraws, fetchStoredDraws, saveDraws } from '../../../lib/drawStore';
-import { generateCombinations, LOTTO_MODEL_VERSION } from '../../../lib/picker';
+import { assertCurrentHistory } from '../../../lib/drawHistory';
+import { assertEnoughDraws, fetchStoredDraws } from '../../../lib/drawStore';
+import { generateRecommendation } from '../../../lib/picker';
 
 export async function POST(request) {
   try {
     const body = await request.json().catch(() => ({}));
-    const count = Math.max(1, Math.min(20, Number(body.count) || 5));
-
-    let draws = await fetchStoredDraws();
-    if (!draws.length) {
-      draws = await fetchHistory();
-      await saveDraws(draws);
+    const count = Math.max(1, Math.min(20, Number(body?.count) || 5));
+    const { seed, strategy } = body ?? {};
+    if ((seed !== undefined && (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff))
+      || (strategy !== undefined && !['uniform', 'uniform-disjoint'].includes(strategy))) {
+      return Response.json({ error: 'Invalid seed or strategy.' }, { status: 400 });
     }
+
+    const draws = await fetchStoredDraws();
+    assertCurrentHistory(draws);
     assertEnoughDraws(draws);
 
-    const picks = generateCombinations(draws, { count });
+    const recommendation = generateRecommendation(draws, { count, seed, strategy });
 
     return Response.json({
-      picks,
-      modelVersion: LOTTO_MODEL_VERSION,
+      ...recommendation,
       history: {
         firstDraw: draws[0]?.drawNo,
         latestDraw: draws[draws.length - 1]?.drawNo,
@@ -30,7 +31,7 @@ export async function POST(request) {
       {
         error: error.message || 'Failed to generate lotto picks.',
       },
-      { status: 500 },
+      { status: error.status ?? 500 },
     );
   }
 }

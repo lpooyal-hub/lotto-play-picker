@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 
 import requests
 
@@ -9,6 +10,15 @@ from .lotto_prizes import normalize_match_results
 
 MIN_ANALYSIS_DRAWS = 100
 SUPABASE_PAGE_SIZE = 1000
+logger = logging.getLogger(__name__)
+_metadata_warning_logged = False
+
+
+class SupabaseError(RuntimeError):
+    def __init__(self, status: int, body: dict):
+        self.code = body.get("code")
+        self.detail = str(body.get("message", ""))
+        super().__init__(f"Supabase request failed: {status} {self.detail[:300]}")
 
 
 def _headers() -> dict[str, str]:
@@ -30,7 +40,11 @@ def _request(method: str, path: str, headers: dict | None = None, **kwargs):
     request_headers = headers or _headers()
     response = requests.request(method, _url(path), headers=request_headers, timeout=30, **kwargs)
     if response.status_code >= 400:
-        raise RuntimeError(f"Supabase request failed: {response.status_code} {response.text[:300]}")
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        raise SupabaseError(response.status_code, body if isinstance(body, dict) else {})
     if not response.text.strip():
         return None
     return response.json()
@@ -118,14 +132,37 @@ def fetch_prediction_by_draw(target_draw_no: int) -> dict | None:
     return rows[0] if rows else None
 
 
-def insert_prediction(target_draw_no: int, picks: list[list[int]]) -> dict:
-    rows = _request(
-        "POST",
-        "lotto_predictions?select=*",
-        headers={**_headers(), "Prefer": "return=representation"},
-        json={"target_draw_no": target_draw_no, "picks": picks},
-    )
-    return rows[0]
+def insert_prediction(target_draw_no: int, recommendation: dict) -> dict:
+    global _metadata_warning_logged
+    base = {"target_draw_no": target_draw_no, "picks": recommendation["picks"]}
+    versioned = {
+        **base, "model_version": recommendation["modelVersion"],
+        "generation_metadata": recommendation["generation"],
+    }
+
+    def insert(row: dict) -> list[dict]:
+        return _request(
+            "POST",
+            "lotto_predictions?on_conflict=target_draw_no&select=*",
+            headers={**_headers(), "Prefer": "resolution=ignore-duplicates,return=representation"},
+            json=row,
+        ) or []
+
+    try:
+        rows = insert(versioned)
+    except SupabaseError as error:
+        if error.code != "PGRST204" or not any(name in error.detail for name in ("model_version", "generation_metadata")):
+            raise
+        if not _metadata_warning_logged:
+            logger.warning("Lotto recommendation metadata unavailable: apply the v3 schema migration.")
+            _metadata_warning_logged = True
+        rows = insert(base)
+    if rows:
+        return rows[0]
+    existing = fetch_prediction_by_draw(target_draw_no)
+    if existing is None:
+        raise RuntimeError("Prediction conflict but no stored recommendation was found.")
+    return existing
 
 
 def fetch_unchecked_predictions(latest_draw_no: int) -> list[dict]:
@@ -138,10 +175,10 @@ def fetch_unchecked_predictions(latest_draw_no: int) -> list[dict]:
     )
 
 
-def update_prediction_result(prediction_id: str, draw: dict, match_results: list[dict]) -> dict:
+def update_prediction_result(prediction_id: str, draw: dict, match_results: list[dict]) -> dict | None:
     rows = _request(
         "PATCH",
-        f"lotto_predictions?id=eq.{prediction_id}&select=*",
+        f"lotto_predictions?id=eq.{prediction_id}&checked_at=is.null&select=*",
         headers={**_headers(), "Prefer": "return=representation"},
         json={
             "winning_numbers": draw["numbers"],
@@ -150,4 +187,4 @@ def update_prediction_result(prediction_id: str, draw: dict, match_results: list
             "checked_at": datetime.now(timezone.utc).isoformat(),
         },
     )
-    return rows[0]
+    return rows[0] if rows else None

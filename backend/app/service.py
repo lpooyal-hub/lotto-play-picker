@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
-from .dhlottery import (
-    fetch_draw_with_fallback,
-    fetch_draw_with_prizes,
-    fetch_history,
-    find_latest_draw_no,
-    find_latest_draw_no_from_known,
+from .dhlottery import fetch_draw_with_fallback, fetch_draw_with_prizes
+from .draw_history import (
+    HistoryUnavailable,
+    assert_current_history,
+    expected_published_draw,
+    is_valid_draw,
+    missing_draw_numbers,
+    same_draw,
 )
 from .lotto_prizes import has_unresolved_variable_prize
-from .picker import (
-    compare_pick_with_draw,
-    generate_combinations,
-)
+from .picker import compare_pick_with_draw, generate_recommendation
 from .store import (
     assert_enough_draws,
     fetch_latest_stored_draw,
@@ -26,86 +26,75 @@ from .store import (
 )
 
 logger = logging.getLogger("uvicorn.error")
+SYNC_BATCH_SIZE = 12
 
 
 def sync_draws() -> dict:
-    latest_stored_draw = fetch_latest_stored_draw()
-    if not latest_stored_draw:
-        draws = fetch_history()
-        saved = save_draws(draws)
-        return {
-            "synced": len(saved),
-            "firstDraw": saved[0]["drawNo"] if saved else None,
-            "latestDraw": saved[-1]["drawNo"] if saved else None,
-        }
-
-    latest_stored_draw_no = latest_stored_draw["drawNo"]
-    latest_live_draw_no = find_latest_draw_no_from_known(latest_stored_draw_no)
-    missing_draws = []
-
-    for draw_no in range(latest_stored_draw_no + 1, latest_live_draw_no + 1):
-        draw = fetch_draw_with_fallback(draw_no)
-        if draw:
-            missing_draws.append(draw)
-
-    saved = save_draws(missing_draws) if missing_draws else []
-    return {
-        "synced": len(saved),
-        "firstDraw": missing_draws[0]["drawNo"] if missing_draws else None,
-        "latestDraw": missing_draws[-1]["drawNo"] if missing_draws else latest_stored_draw_no,
-    }
-
-
-def load_analysis_draws(target_draw_no: int) -> list[dict]:
     draws = fetch_stored_draws()
-    if not draws:
-        draws = fetch_history()
-        save_draws(draws)
-
-    analysis_draws = [draw for draw in draws if draw["drawNo"] < target_draw_no]
-    assert_enough_draws(analysis_draws)
-    return analysis_draws
+    expected = expected_published_draw()
+    missing = missing_draw_numbers(draws, expected)
+    synced = 0
+    if missing:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for start in range(0, len(missing), SYNC_BATCH_SIZE):
+                batch = missing[start:start + SYNC_BATCH_SIZE]
+                fresh = list(executor.map(fetch_draw_with_fallback, batch))
+                if any(not is_valid_draw(draw, draw_no) for draw, draw_no in zip(fresh, batch, strict=True)):
+                    raise HistoryUnavailable("A scheduled lotto draw could not be verified. Retry the draw sync later.")
+                synced += len(save_draws(fresh))
+    return {"synced": synced, "firstDraw": missing[0] if missing else None, "latestDraw": expected or None}
 
 
 def generate_weekly_prediction() -> dict:
-    latest_stored_draw = fetch_latest_stored_draw()
-    latest_draw_no = latest_stored_draw["drawNo"] if latest_stored_draw else find_latest_draw_no()
-    target_draw_no = latest_draw_no + 1
+    draws = fetch_stored_draws()
+    target_draw_no = assert_current_history(draws) + 1
     existing = fetch_prediction_by_draw(target_draw_no)
     if existing:
         return existing
 
-    draws = load_analysis_draws(target_draw_no)
-    picks = generate_combinations(draws, count=5)
-    return insert_prediction(target_draw_no, picks)
+    assert_enough_draws(draws)
+    recommendation = generate_recommendation(draws, count=5, target_draw_no=target_draw_no)
+    assert_current_history(draws)
+    return insert_prediction(target_draw_no, recommendation)
+
+
+def load_verified_draw(draw_no: int, *, with_prizes: bool = False) -> dict | None:
+    if not 1 <= draw_no <= expected_published_draw():
+        return None
+    try:
+        draw = fetch_draw_with_prizes(draw_no) if with_prizes else fetch_draw_with_fallback(draw_no)
+    except Exception:
+        logger.warning("Official lotto draw lookup failed for draw %s", draw_no, exc_info=True)
+        return None
+    return draw if is_valid_draw(draw, draw_no) else None
 
 
 def check_prediction_results() -> list[dict]:
-    latest_stored_draw = fetch_latest_stored_draw()
-    latest_draw_no = latest_stored_draw["drawNo"] if latest_stored_draw else find_latest_draw_no()
-    stored_draws = fetch_stored_draws()
+    latest = fetch_latest_stored_draw()
+    if not latest:
+        return []
+    predictions = fetch_unchecked_predictions(min(latest["drawNo"], expected_published_draw()))
+    if not predictions:
+        return []
+
+    stored_draws = {draw["drawNo"]: draw for draw in fetch_stored_draws()}
     checked = []
-
-    for prediction in fetch_unchecked_predictions(latest_draw_no):
-        cached_draw = next((item for item in stored_draws if item["drawNo"] == prediction["target_draw_no"]), None)
-        draw = cached_draw or fetch_draw_with_fallback(prediction["target_draw_no"])
-        if not draw:
+    for prediction in predictions:
+        draw_no = prediction["target_draw_no"]
+        draw = stored_draws.get(draw_no) or fetch_draw_with_fallback(draw_no)
+        if not is_valid_draw(draw, draw_no):
             continue
-
-        match_results = [compare_pick_with_draw(pick, draw) for pick in prediction["picks"]]
-        if has_unresolved_variable_prize(match_results):
-            prize_draw = fetch_draw_with_prizes(prediction["target_draw_no"])
-            if prize_draw:
-                draw = prize_draw
-                match_results = [compare_pick_with_draw(pick, draw) for pick in prediction["picks"]]
-        if has_unresolved_variable_prize(match_results):
-            logger.warning(
-                "Lotto result check deferred: variable prize data unavailable for draw %s",
-                prediction["target_draw_no"],
-            )
-            continue
-        checked.append(update_prediction_result(prediction["id"], draw, match_results))
-
+        results = [compare_pick_with_draw(pick, draw) for pick in prediction["picks"]]
+        if has_unresolved_variable_prize(results):
+            verified = load_verified_draw(draw_no, with_prizes=True)
+            if verified and same_draw(draw, verified):
+                results = [compare_pick_with_draw(pick, verified) for pick in prediction["picks"]]
+            if has_unresolved_variable_prize(results):
+                logger.warning("Lotto result check deferred: variable prize data unavailable for draw %s", draw_no)
+                continue
+        updated = update_prediction_result(prediction["id"], draw, results)
+        if updated:
+            checked.append(updated)
     return checked
 
 
@@ -117,54 +106,20 @@ def run_lotto_maintenance() -> dict:
     sync_result = sync_draws()
     checked = check_prediction_results()
     prediction = generate_weekly_prediction()
-
-    return {
-        "sync": sync_result,
-        "checkedCount": len(checked),
-        "prediction": prediction,
-    }
+    return {"sync": sync_result, "checkedCount": len(checked), "prediction": prediction}
 
 
 def ensure_lotto_current() -> dict:
-    logger.info("Lotto ensure: starting")
-    latest_stored_draw = fetch_latest_stored_draw()
-    logger.info("Lotto ensure: latest stored draw=%s", latest_stored_draw["drawNo"] if latest_stored_draw else None)
-    if latest_stored_draw:
-        latest_live_draw_no = find_latest_draw_no_from_known(latest_stored_draw["drawNo"])
-    else:
-        latest_live_draw_no = find_latest_draw_no()
-    logger.info("Lotto ensure: latest live draw=%s", latest_live_draw_no)
-    latest_stored_draw_no = latest_stored_draw["drawNo"] if latest_stored_draw else 0
-    target_draw_no = latest_live_draw_no + 1
-    existing_prediction = fetch_prediction_by_draw(target_draw_no)
-    logger.info("Lotto ensure: target draw=%s existing prediction=%s", target_draw_no, bool(existing_prediction))
-    unchecked_predictions = fetch_unchecked_predictions(latest_live_draw_no)
-    logger.info("Lotto ensure: unchecked predictions=%s", len(unchecked_predictions))
-
-    maintenance_needed = (
-        latest_stored_draw_no < latest_live_draw_no
-        or existing_prediction is None
-        or bool(unchecked_predictions)
+    draws = fetch_stored_draws()
+    expected = expected_published_draw()
+    latest_stored = draws[-1]["drawNo"] if draws else 0
+    target = expected + 1
+    status = {"ok": True, "latestStoredDraw": latest_stored, "latestLiveDraw": expected, "targetDraw": target}
+    needs_maintenance = (
+        bool(missing_draw_numbers(draws, expected))
+        or fetch_prediction_by_draw(target) is None
+        or bool(fetch_unchecked_predictions(expected))
     )
-    logger.info("Lotto ensure: maintenance needed=%s", maintenance_needed)
-
-    if not maintenance_needed:
-        return {
-            "ok": True,
-            "needed": False,
-            "latestStoredDraw": latest_stored_draw_no,
-            "latestLiveDraw": latest_live_draw_no,
-            "targetDraw": target_draw_no,
-        }
-
-    logger.info("Lotto ensure: running maintenance")
-    result = run_lotto_maintenance()
-    logger.info("Lotto ensure: maintenance finished")
-    return {
-        "ok": True,
-        "needed": True,
-        "latestStoredDraw": latest_stored_draw_no,
-        "latestLiveDraw": latest_live_draw_no,
-        "targetDraw": target_draw_no,
-        **result,
-    }
+    if not needs_maintenance:
+        return {**status, "needed": False}
+    return {**status, "needed": True, **run_lotto_maintenance()}
